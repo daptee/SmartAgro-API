@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\TransfersMonthlyData;
 use App\Http\Controllers\BusinessIndicatorControlController;
 use App\Models\AgriculturalInputOutputRelationship;
 use App\Models\BusinessIndicatorControl;
@@ -16,10 +17,11 @@ use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Schema;
 
 class BusinessIndicatorDataTransferController extends Controller
 {
+    use TransfersMonthlyData;
+
     /**
      * Todos los modelos usan columnas 'month' y 'year' directas.
      */
@@ -70,6 +72,7 @@ class BusinessIndicatorDataTransferController extends Controller
                 'year'        => $year,
                 'exported_at' => now()->toISOString(),
                 'blocks'      => $blocks,
+                'references'  => $this->buildReferences($blocks),
             ];
 
             $filename = "business_indicator_data_{$year}_" . str_pad($month, 2, '0', STR_PAD_LEFT) . ".json";
@@ -117,6 +120,7 @@ class BusinessIndicatorDataTransferController extends Controller
             $now    = now()->toDateTimeString();
             $results = [];
             $overwrite = $request->boolean('overwrite');
+            $this->loadClassificationMap($data['references'] ?? []);
 
             DB::transaction(function () use ($blocks, $month, $year, $now, $overwrite, &$results) {
                 // business_indicator_controls
@@ -168,69 +172,5 @@ class BusinessIndicatorDataTransferController extends Controller
             ]);
             return response()->json(['message' => 'Error al importar los datos.', 'error' => $e->getMessage()], 500);
         }
-    }
-
-    /**
-     * Importa un bloque de registros para el mes/año.
-     * - Sin overwrite: solo inserta si no existen datos para el mes/año en la tabla.
-     * - Con overwrite: elimina (soft delete) los datos existentes del mes/año y luego inserta.
-     *
-     * @param callable $scope Recibe la clase del modelo y devuelve el query filtrado por mes/año.
-     */
-    private function importBlock(string $key, array $records, string $model, callable $scope, string $now, bool $overwrite = false): string
-    {
-        if (empty($records)) {
-            return 'skipped (no data in file)';
-        }
-
-        $removed = 0;
-        if ($scope($model)->exists()) {
-            if (!$overwrite) {
-                return 'skipped (already exists)';
-            }
-            $removed = $scope($model)->delete();
-        }
-
-        $toInsert = array_map(function ($record) use ($now) {
-            unset($record['id']);
-
-            if (!empty($record['created_at'])) {
-                $record['created_at'] = date('Y-m-d H:i:s', strtotime($record['created_at']));
-            } else {
-                $record['created_at'] = $now;
-            }
-
-            $record['updated_at'] = $now;
-
-            foreach ($record as $k => $v) {
-                if (is_array($v)) {
-                    $record[$k] = json_encode($v);
-                }
-            }
-            return $record;
-        }, $records);
-
-        // Descartar columnas que no existen en la tabla destino (los esquemas de dev y prod pueden diferir)
-        $instance = new $model;
-        $columns  = array_flip(Schema::connection($instance->getConnectionName())->getColumnListing($instance->getTable()));
-        $ignored  = [];
-        $toInsert = array_map(function ($record) use ($columns, &$ignored) {
-            foreach (array_diff_key($record, $columns) as $column => $_) {
-                $ignored[$column] = true;
-            }
-            return array_intersect_key($record, $columns);
-        }, $toInsert);
-
-        $model::insert($toInsert);
-
-        $result = $removed > 0
-            ? 'replaced (' . count($toInsert) . ' records imported, ' . $removed . ' removed)'
-            : 'imported (' . count($toInsert) . ' records)';
-
-        if (!empty($ignored)) {
-            $result .= ' [ignored columns: ' . implode(', ', array_keys($ignored)) . ']';
-        }
-
-        return $result;
     }
 }
