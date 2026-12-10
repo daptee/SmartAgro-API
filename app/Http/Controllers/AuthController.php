@@ -22,6 +22,7 @@ use Exception;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
@@ -326,6 +327,108 @@ class AuthController extends Controller
         Log::info($company);
 
         return $this->respondWithToken($token, $company);
+    }
+
+    public function auth_login_google(Request $request)
+    {
+        $action = "Login de usuario con Google";
+
+        $validator = Validator::make($request->all(), [
+            'id_token' => 'required|string',
+        ]);
+
+        if ($validator->fails()) {
+            $response = [
+                'message' => 'Alguna de las validaciones falló',
+                'errors' => $validator->errors(),
+            ];
+            Audith::new(null, $action, null, 422, $response);
+            return response()->json($response, 422);
+        }
+
+        $company = null;
+
+        try {
+            $google_user = $this->verify_google_id_token($request->input('id_token'));
+
+            if (!$google_user) {
+                $response = ['message' => 'Token de Google no válido.'];
+                Audith::new(null, $action, null, 401, $response);
+                return response()->json($response, 401);
+            }
+
+            $email = $google_user['email'];
+            $user = User::where('email', $email)->first();
+
+            if (!$user) {
+                $response = ['message' => 'No existe una cuenta registrada con este correo. Por favor, regístrate primero.'];
+                Audith::new(null, $action, ['email' => $email], 404, $response);
+                return response()->json($response, 404);
+            }
+
+            if ($user->id_status == 2) {
+                $response = ['message' => 'Usuario y/o clave no válidos.'];
+                Audith::new($user->id, $action, ['email' => $email], 400, $response);
+                return response()->json($response, 400);
+            }
+
+            // Google ya verificó el correo: si la cuenta no estaba confirmada, la confirmamos
+            if (is_null($user->email_confirmation)) {
+                $user->email_confirmation = now()->format('Y-m-d H:i:s');
+                $user->save();
+            }
+
+            $token = auth()->login($user);
+
+            if ($user->id_plan == 3) {
+                $company = UsersCompany::where('id_user', $user->id)
+                    ->with('plan.company')
+                    ->first();
+            }
+
+            Audith::new($user->id, $action, ['email' => $email], 200, $this->respondWithToken($token, $company));
+        } catch (Exception $e) {
+            $response = ["message" => "No fue posible crear el Token de Autenticación.", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new(null, $action, null, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+
+        return $this->respondWithToken($token, $company);
+    }
+
+    /**
+     * Valida un ID token de Google (Google Identity Services) y devuelve sus datos,
+     * o null si no es válido, no es para nuestro client id o el email no está verificado.
+     */
+    protected function verify_google_id_token(string $id_token): ?array
+    {
+        $client_id = config('services.google.client_id');
+
+        if (!$client_id) {
+            throw new Exception('GOOGLE_CLIENT_ID no está configurado.');
+        }
+
+        $response = Http::timeout(10)->get('https://oauth2.googleapis.com/tokeninfo', [
+            'id_token' => $id_token,
+        ]);
+
+        if (!$response->successful()) {
+            return null;
+        }
+
+        $payload = $response->json();
+
+        $valid_issuer = in_array($payload['iss'] ?? null, ['accounts.google.com', 'https://accounts.google.com'], true);
+        $valid_audience = ($payload['aud'] ?? null) === $client_id;
+        $email_verified = in_array($payload['email_verified'] ?? null, [true, 'true'], true);
+        $not_expired = isset($payload['exp']) && (int) $payload['exp'] > time();
+
+        if (!$valid_issuer || !$valid_audience || !$email_verified || !$not_expired || empty($payload['email'])) {
+            return null;
+        }
+
+        return $payload;
     }
 
     public function auth_login_admin(LoginRequest $request)
