@@ -346,8 +346,6 @@ class AuthController extends Controller
             return response()->json($response, 422);
         }
 
-        $company = null;
-
         try {
             $google_user = $this->verify_google_id_token($request->input('id_token'));
 
@@ -366,35 +364,163 @@ class AuthController extends Controller
                 return response()->json($response, 404);
             }
 
-            if ($user->id_status == 2) {
-                $response = ['message' => 'Usuario y/o clave no válidos.'];
-                Audith::new($user->id, $action, ['email' => $email], 400, $response);
-                return response()->json($response, 400);
-            }
-
-            // Google ya verificó el correo: si la cuenta no estaba confirmada, la confirmamos
-            if (is_null($user->email_confirmation)) {
-                $user->email_confirmation = now()->format('Y-m-d H:i:s');
-                $user->save();
-            }
-
-            $token = auth()->login($user);
-
-            if ($user->id_plan == 3) {
-                $company = UsersCompany::where('id_user', $user->id)
-                    ->with('plan.company')
-                    ->first();
-            }
-
-            Audith::new($user->id, $action, ['email' => $email], 200, $this->respondWithToken($token, $company));
+            return $this->login_google_user($user, $action);
         } catch (Exception $e) {
             $response = ["message" => "No fue posible crear el Token de Autenticación.", "error" => $e->getMessage(), "line" => $e->getLine()];
             Audith::new(null, $action, null, 500, $response);
             Log::debug($response);
             return response()->json($response, 500);
         }
+    }
 
-        return $this->respondWithToken($token, $company);
+    public function auth_register_google(Request $request)
+    {
+        $action = "Registro de usuario con Google";
+
+        $validator = Validator::make($request->all(), [
+            'id_token' => 'required|string',
+            'id_user_profile' => 'required|numeric',
+            'id_invitation' => 'nullable|string|max:255',
+            'referral_code' => 'nullable|string|max:20',
+        ]);
+
+        if ($validator->fails()) {
+            $response = [
+                'message' => 'Alguna de las validaciones falló',
+                'errors' => $validator->errors(),
+            ];
+            Audith::new(null, $action, $request->except('id_token'), 422, $response);
+            return response()->json($response, 422);
+        }
+
+        $audit_data = $request->except('id_token');
+
+        try {
+            $google_user = $this->verify_google_id_token($request->input('id_token'));
+        } catch (Exception $e) {
+            $response = ["message" => "Error al validar el token de Google.", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new(null, $action, $audit_data, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+
+        if (!$google_user) {
+            $response = ['message' => 'Token de Google no válido.'];
+            Audith::new(null, $action, $audit_data, 401, $response);
+            return response()->json($response, 401);
+        }
+
+        $email = $google_user['email'];
+        $audit_data['email'] = $email;
+
+        // Si ya tiene cuenta, no la duplicamos: lo logueamos directamente
+        $existing_user = User::where('email', $email)->first();
+        if ($existing_user) {
+            return $this->login_google_user($existing_user, $action);
+        }
+
+        $id_invitation = $request->input('id_invitation');
+
+        $referred_by = null;
+        if ($request->filled('referral_code')) {
+            $referred_by = User::where('referral_code', $request->referral_code)->first()?->id;
+        }
+
+        try {
+            DB::beginTransaction();
+
+            if ($id_invitation && !$this->valid_invitation($id_invitation, $email)) {
+                DB::rollBack();
+                $response = [
+                    'message' => 'Debes registrarte con el correo que recibiste la invitación.',
+                    'error_code' => 404
+                ];
+                Audith::new(null, $action, $audit_data, 422, $response);
+                return response()->json($response, 422);
+            }
+
+            $new_user = new $this->model([
+                'name' => $google_user['given_name'] ?? Str::before($google_user['name'] ?? $email, ' '),
+                'last_name' => $google_user['family_name'] ?? '',
+                'email' => $email,
+                // Contraseña aleatoria: si luego quiere entrar con email/clave usa "recuperar contraseña"
+                'password' => Str::random(32),
+                'id_user_profile' => $request->input('id_user_profile'),
+                'referral_code' => null,
+                'referred_by' => $referred_by,
+                // Google ya verificó el correo
+                'email_confirmation' => now()->format('Y-m-d H:i:s'),
+            ]);
+            $new_user->save();
+
+            Audith::new($new_user->id, $action, $audit_data, 200, ['message' => "Registro de {$this->s} exitoso"]);
+            DB::commit();
+        } catch (Exception $e) {
+            DB::rollBack();
+            $response = ["message" => "Error al crear {$this->s} en registro", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new(null, $action, $audit_data, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+
+        if ($id_invitation) {
+            try {
+                $data_invitation = $this->accept_invitation($id_invitation, $request);
+                $company = $data_invitation['user_company']['plan']['company'] ?? null;
+
+                if ($company) {
+                    $new_user->update(['id_plan' => 3]);
+                    UserPlan::save_history($new_user->id, 3, ['reason' => 'Aceptó la invitación al plan de empresa', 'company' => $company], null, null);
+                } else {
+                    Audith::new($new_user->id, "Error al aceptar invitación de empresa en registro con Google.", $audit_data, 500, $company);
+                }
+            } catch (Exception $e) {
+                Audith::new($new_user->id, "Error al aceptar invitación de empresa en registro con Google.", $audit_data, 500, $e->getMessage());
+                Log::debug(["message" => "Error al aceptar invitación en registro con Google.", "error" => $e->getMessage(), "line" => $e->getLine()]);
+            }
+        }
+
+        try {
+            return $this->login_google_user($new_user->fresh(), $action);
+        } catch (Exception $e) {
+            $response = ["message" => "Usuario registrado, pero no fue posible crear el Token de Autenticación.", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new($new_user->id, $action, $audit_data, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+    }
+
+    /**
+     * Genera el JWT para un usuario ya validado por Google (login o registro).
+     */
+    protected function login_google_user(User $user, string $action)
+    {
+        $company = null;
+
+        if ($user->id_status == 2) {
+            $response = ['message' => 'Usuario y/o clave no válidos.'];
+            Audith::new($user->id, $action, ['email' => $user->email], 400, $response);
+            return response()->json($response, 400);
+        }
+
+        // Google ya verificó el correo: si la cuenta no estaba confirmada, la confirmamos
+        if (is_null($user->email_confirmation)) {
+            $user->email_confirmation = now()->format('Y-m-d H:i:s');
+            $user->save();
+        }
+
+        $token = auth()->login($user);
+
+        if ($user->id_plan == 3) {
+            $company = UsersCompany::where('id_user', $user->id)
+                ->with('plan.company')
+                ->first();
+        }
+
+        $response = $this->respondWithToken($token, $company);
+        Audith::new($user->id, $action, ['email' => $user->email], 200, $response);
+
+        return $response;
     }
 
     /**
