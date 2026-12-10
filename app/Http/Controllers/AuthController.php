@@ -364,7 +364,7 @@ class AuthController extends Controller
                 return response()->json($response, 404);
             }
 
-            return $this->login_google_user($user, $action);
+            return $this->login_google_user($user, $action, $google_user['picture'] ?? null);
         } catch (Exception $e) {
             $response = ["message" => "No fue posible crear el Token de Autenticación.", "error" => $e->getMessage(), "line" => $e->getLine()];
             Audith::new(null, $action, null, 500, $response);
@@ -416,7 +416,7 @@ class AuthController extends Controller
         // Si ya tiene cuenta, no la duplicamos: lo logueamos directamente
         $existing_user = User::where('email', $email)->first();
         if ($existing_user) {
-            return $this->login_google_user($existing_user, $action);
+            return $this->login_google_user($existing_user, $action, $google_user['picture'] ?? null);
         }
 
         $id_invitation = $request->input('id_invitation');
@@ -481,7 +481,7 @@ class AuthController extends Controller
         }
 
         try {
-            return $this->login_google_user($new_user->fresh(), $action);
+            return $this->login_google_user($new_user->fresh(), $action, $google_user['picture'] ?? null);
         } catch (Exception $e) {
             $response = ["message" => "Usuario registrado, pero no fue posible crear el Token de Autenticación.", "error" => $e->getMessage(), "line" => $e->getLine()];
             Audith::new($new_user->id, $action, $audit_data, 500, $response);
@@ -493,7 +493,7 @@ class AuthController extends Controller
     /**
      * Genera el JWT para un usuario ya validado por Google (login o registro).
      */
-    protected function login_google_user(User $user, string $action)
+    protected function login_google_user(User $user, string $action, ?string $picture_url = null)
     {
         $company = null;
 
@@ -509,6 +509,16 @@ class AuthController extends Controller
             $user->save();
         }
 
+        // Foto de perfil de Google, solo si todavía no tiene una (no pisamos la que subió).
+        // Va antes de generar el token porque el JWT incluye profile_picture.
+        if (empty($user->profile_picture) && $picture_url) {
+            $path = $this->save_google_profile_picture($picture_url);
+            if ($path) {
+                $user->profile_picture = $path;
+                $user->save();
+            }
+        }
+
         $token = auth()->login($user);
 
         if ($user->id_plan == 3) {
@@ -521,6 +531,50 @@ class AuthController extends Controller
         Audith::new($user->id, $action, ['email' => $user->email], 200, $response);
 
         return $response;
+    }
+
+    /**
+     * Descarga la foto de perfil de Google y la guarda en public/users/profiles/
+     * (mismo formato que la subida manual). Devuelve la ruta relativa o null si falla;
+     * un error acá nunca debe impedir el login.
+     */
+    protected function save_google_profile_picture(string $picture_url): ?string
+    {
+        try {
+            $host = parse_url($picture_url, PHP_URL_HOST) ?? '';
+            if (parse_url($picture_url, PHP_URL_SCHEME) !== 'https' || !str_ends_with($host, '.googleusercontent.com')) {
+                return null;
+            }
+
+            // Google entrega la foto a 96px (sufijo "=s96-c"); pedimos una versión más grande
+            $picture_url = preg_replace('/=s\d+(-c)?$/', '=s400-c', $picture_url);
+
+            $response = Http::timeout(10)->get($picture_url);
+            if (!$response->successful()) {
+                return null;
+            }
+
+            $extensions = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'image/gif' => 'gif'];
+            $content_type = strtolower(trim(explode(';', $response->header('Content-Type'))[0]));
+            $body = $response->body();
+
+            if (!isset($extensions[$content_type]) || strlen($body) === 0 || strlen($body) > 2 * 1024 * 1024) {
+                return null;
+            }
+
+            $folder = 'users/profiles/';
+            if (!is_dir(public_path($folder))) {
+                mkdir(public_path($folder), 0755, true);
+            }
+
+            $file_name = Str::random(5) . time() . '.' . $extensions[$content_type];
+            file_put_contents(public_path($folder . $file_name), $body);
+
+            return '/' . $folder . $file_name;
+        } catch (Exception $e) {
+            Log::debug(["message" => "Error al guardar foto de perfil de Google", "error" => $e->getMessage(), "line" => $e->getLine()]);
+            return null;
+        }
     }
 
     /**
