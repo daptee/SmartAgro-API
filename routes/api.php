@@ -342,7 +342,7 @@ Route::get('dolar/blue', function () {
 Route::get('/clear-cache', function () {
     Artisan::call('cache:clear');
     Artisan::call('config:cache');
-    Artisan::call('route:cache');
+    Artisan::call('route:clear');
     Artisan::call('view:cache');
     Artisan::call('migrate', ['--force' => true]);
 
