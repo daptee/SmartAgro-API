@@ -76,6 +76,8 @@ Route::get('faqs', [FaqController::class, 'index']);
 Route::controller(AuthController::class)->group(function () {
     Route::post('auth/register', 'auth_register');
     Route::post('auth/login', 'auth_login');
+    Route::post('auth/login-google', 'auth_login_google');
+    Route::post('auth/register-google', 'auth_register_google');
     Route::post('auth/password-recovery', 'auth_password_recovery');
     Route::post('auth/password-recovery-token', 'auth_password_recovery_token');
     Route::post('auth/account-confirmation', 'auth_account_confirmation');
@@ -340,7 +342,7 @@ Route::get('dolar/blue', function () {
 Route::get('/clear-cache', function () {
     Artisan::call('cache:clear');
     Artisan::call('config:cache');
-    Artisan::call('route:cache');
+    Artisan::call('route:clear');
     Artisan::call('view:cache');
     Artisan::call('migrate', ['--force' => true]);
 

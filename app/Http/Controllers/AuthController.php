@@ -22,6 +22,7 @@ use Exception;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
@@ -326,6 +327,288 @@ class AuthController extends Controller
         Log::info($company);
 
         return $this->respondWithToken($token, $company);
+    }
+
+    public function auth_login_google(Request $request)
+    {
+        $action = "Login de usuario con Google";
+
+        $validator = Validator::make($request->all(), [
+            'id_token' => 'required|string',
+        ]);
+
+        if ($validator->fails()) {
+            $response = [
+                'message' => 'Alguna de las validaciones falló',
+                'errors' => $validator->errors(),
+            ];
+            Audith::new(null, $action, null, 422, $response);
+            return response()->json($response, 422);
+        }
+
+        try {
+            $google_user = $this->verify_google_id_token($request->input('id_token'));
+
+            if (!$google_user) {
+                $response = ['message' => 'Token de Google no válido.'];
+                Audith::new(null, $action, null, 401, $response);
+                return response()->json($response, 401);
+            }
+
+            $email = $google_user['email'];
+            $user = User::where('email', $email)->first();
+
+            if (!$user) {
+                $response = ['message' => 'No existe una cuenta registrada con este correo. Por favor, regístrate primero.'];
+                Audith::new(null, $action, ['email' => $email], 404, $response);
+                return response()->json($response, 404);
+            }
+
+            return $this->login_google_user($user, $action, $google_user['picture'] ?? null);
+        } catch (Exception $e) {
+            $response = ["message" => "No fue posible crear el Token de Autenticación.", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new(null, $action, null, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+    }
+
+    public function auth_register_google(Request $request)
+    {
+        $action = "Registro de usuario con Google";
+
+        $validator = Validator::make($request->all(), [
+            'id_token' => 'required|string',
+            'id_user_profile' => 'required|numeric',
+            'id_invitation' => 'nullable|string|max:255',
+            'referral_code' => 'nullable|string|max:20',
+        ]);
+
+        if ($validator->fails()) {
+            $response = [
+                'message' => 'Alguna de las validaciones falló',
+                'errors' => $validator->errors(),
+            ];
+            Audith::new(null, $action, $request->except('id_token'), 422, $response);
+            return response()->json($response, 422);
+        }
+
+        $audit_data = $request->except('id_token');
+
+        try {
+            $google_user = $this->verify_google_id_token($request->input('id_token'));
+        } catch (Exception $e) {
+            $response = ["message" => "Error al validar el token de Google.", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new(null, $action, $audit_data, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+
+        if (!$google_user) {
+            $response = ['message' => 'Token de Google no válido.'];
+            Audith::new(null, $action, $audit_data, 401, $response);
+            return response()->json($response, 401);
+        }
+
+        $email = $google_user['email'];
+        $audit_data['email'] = $email;
+
+        // Si ya tiene cuenta, no la duplicamos: lo logueamos directamente
+        $existing_user = User::where('email', $email)->first();
+        if ($existing_user) {
+            return $this->login_google_user($existing_user, $action, $google_user['picture'] ?? null);
+        }
+
+        $id_invitation = $request->input('id_invitation');
+
+        $referred_by = null;
+        if ($request->filled('referral_code')) {
+            $referred_by = User::where('referral_code', $request->referral_code)->first()?->id;
+        }
+
+        try {
+            DB::beginTransaction();
+
+            if ($id_invitation && !$this->valid_invitation($id_invitation, $email)) {
+                DB::rollBack();
+                $response = [
+                    'message' => 'Debes registrarte con el correo que recibiste la invitación.',
+                    'error_code' => 404
+                ];
+                Audith::new(null, $action, $audit_data, 422, $response);
+                return response()->json($response, 422);
+            }
+
+            $new_user = new $this->model([
+                'name' => $google_user['given_name'] ?? Str::before($google_user['name'] ?? $email, ' '),
+                'last_name' => $google_user['family_name'] ?? '',
+                'email' => $email,
+                // Contraseña aleatoria: si luego quiere entrar con email/clave usa "recuperar contraseña"
+                'password' => Str::random(32),
+                'id_user_profile' => $request->input('id_user_profile'),
+                'referral_code' => null,
+                'referred_by' => $referred_by,
+                // Google ya verificó el correo
+                'email_confirmation' => now()->format('Y-m-d H:i:s'),
+            ]);
+            $new_user->save();
+
+            Audith::new($new_user->id, $action, $audit_data, 200, ['message' => "Registro de {$this->s} exitoso"]);
+            DB::commit();
+        } catch (Exception $e) {
+            DB::rollBack();
+            $response = ["message" => "Error al crear {$this->s} en registro", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new(null, $action, $audit_data, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+
+        if ($id_invitation) {
+            try {
+                $data_invitation = $this->accept_invitation($id_invitation, $request);
+                $company = $data_invitation['user_company']['plan']['company'] ?? null;
+
+                if ($company) {
+                    $new_user->update(['id_plan' => 3]);
+                    UserPlan::save_history($new_user->id, 3, ['reason' => 'Aceptó la invitación al plan de empresa', 'company' => $company], null, null);
+                } else {
+                    Audith::new($new_user->id, "Error al aceptar invitación de empresa en registro con Google.", $audit_data, 500, $company);
+                }
+            } catch (Exception $e) {
+                Audith::new($new_user->id, "Error al aceptar invitación de empresa en registro con Google.", $audit_data, 500, $e->getMessage());
+                Log::debug(["message" => "Error al aceptar invitación en registro con Google.", "error" => $e->getMessage(), "line" => $e->getLine()]);
+            }
+        }
+
+        try {
+            return $this->login_google_user($new_user->fresh(), $action, $google_user['picture'] ?? null);
+        } catch (Exception $e) {
+            $response = ["message" => "Usuario registrado, pero no fue posible crear el Token de Autenticación.", "error" => $e->getMessage(), "line" => $e->getLine()];
+            Audith::new($new_user->id, $action, $audit_data, 500, $response);
+            Log::debug($response);
+            return response()->json($response, 500);
+        }
+    }
+
+    /**
+     * Genera el JWT para un usuario ya validado por Google (login o registro).
+     */
+    protected function login_google_user(User $user, string $action, ?string $picture_url = null)
+    {
+        $company = null;
+
+        if ($user->id_status == 2) {
+            $response = ['message' => 'Usuario y/o clave no válidos.'];
+            Audith::new($user->id, $action, ['email' => $user->email], 400, $response);
+            return response()->json($response, 400);
+        }
+
+        // Google ya verificó el correo: si la cuenta no estaba confirmada, la confirmamos
+        if (is_null($user->email_confirmation)) {
+            $user->email_confirmation = now()->format('Y-m-d H:i:s');
+            $user->save();
+        }
+
+        // Foto de perfil de Google, solo si todavía no tiene una (no pisamos la que subió).
+        // Va antes de generar el token porque el JWT incluye profile_picture.
+        if (empty($user->profile_picture) && $picture_url) {
+            $path = $this->save_google_profile_picture($picture_url);
+            if ($path) {
+                $user->profile_picture = $path;
+                $user->save();
+            }
+        }
+
+        $token = auth()->login($user);
+
+        if ($user->id_plan == 3) {
+            $company = UsersCompany::where('id_user', $user->id)
+                ->with('plan.company')
+                ->first();
+        }
+
+        $response = $this->respondWithToken($token, $company);
+        Audith::new($user->id, $action, ['email' => $user->email], 200, $response);
+
+        return $response;
+    }
+
+    /**
+     * Descarga la foto de perfil de Google y la guarda en public/users/profiles/
+     * (mismo formato que la subida manual). Devuelve la ruta relativa o null si falla;
+     * un error acá nunca debe impedir el login.
+     */
+    protected function save_google_profile_picture(string $picture_url): ?string
+    {
+        try {
+            $host = parse_url($picture_url, PHP_URL_HOST) ?? '';
+            if (parse_url($picture_url, PHP_URL_SCHEME) !== 'https' || !str_ends_with($host, '.googleusercontent.com')) {
+                return null;
+            }
+
+            // Google entrega la foto a 96px (sufijo "=s96-c"); pedimos una versión más grande
+            $picture_url = preg_replace('/=s\d+(-c)?$/', '=s400-c', $picture_url);
+
+            $response = Http::timeout(10)->get($picture_url);
+            if (!$response->successful()) {
+                return null;
+            }
+
+            $extensions = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'image/gif' => 'gif'];
+            $content_type = strtolower(trim(explode(';', $response->header('Content-Type'))[0]));
+            $body = $response->body();
+
+            if (!isset($extensions[$content_type]) || strlen($body) === 0 || strlen($body) > 2 * 1024 * 1024) {
+                return null;
+            }
+
+            $folder = 'users/profiles/';
+            if (!is_dir(public_path($folder))) {
+                mkdir(public_path($folder), 0755, true);
+            }
+
+            $file_name = Str::random(5) . time() . '.' . $extensions[$content_type];
+            file_put_contents(public_path($folder . $file_name), $body);
+
+            return '/' . $folder . $file_name;
+        } catch (Exception $e) {
+            Log::debug(["message" => "Error al guardar foto de perfil de Google", "error" => $e->getMessage(), "line" => $e->getLine()]);
+            return null;
+        }
+    }
+
+    /**
+     * Valida un ID token de Google (Google Identity Services) y devuelve sus datos,
+     * o null si no es válido, no es para nuestro client id o el email no está verificado.
+     */
+    protected function verify_google_id_token(string $id_token): ?array
+    {
+        $client_id = config('services.google.client_id');
+
+        if (!$client_id) {
+            throw new Exception('GOOGLE_CLIENT_ID no está configurado.');
+        }
+
+        $response = Http::timeout(10)->get('https://oauth2.googleapis.com/tokeninfo', [
+            'id_token' => $id_token,
+        ]);
+
+        if (!$response->successful()) {
+            return null;
+        }
+
+        $payload = $response->json();
+
+        $valid_issuer = in_array($payload['iss'] ?? null, ['accounts.google.com', 'https://accounts.google.com'], true);
+        $valid_audience = ($payload['aud'] ?? null) === $client_id;
+        $email_verified = in_array($payload['email_verified'] ?? null, [true, 'true'], true);
+        $not_expired = isset($payload['exp']) && (int) $payload['exp'] > time();
+
+        if (!$valid_issuer || !$valid_audience || !$email_verified || !$not_expired || empty($payload['email'])) {
+            return null;
+        }
+
+        return $payload;
     }
 
     public function auth_login_admin(LoginRequest $request)
