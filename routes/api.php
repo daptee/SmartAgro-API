@@ -341,14 +341,13 @@ Route::get('dolar/blue', function () {
 
 Route::get('/clear-cache', function () {
     Artisan::call('cache:clear');
-    Artisan::call('config:cache');
+    Artisan::call('config:clear');
     Artisan::call('route:clear');
     Artisan::call('view:cache');
-    Artisan::call('migrate', ['--force' => true]);
 
     return response()->json([
         "message" => "Cache cleared successfully"
     ]);
-});
+})->middleware(['admin', 'check_permissions_hash']);
 
 Route::post('/webhooks/mercadopago', [SubscriptionController::class, 'handleWebhook'])->name('webhook.mercadopago');
